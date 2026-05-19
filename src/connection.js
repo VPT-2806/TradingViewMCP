@@ -2,8 +2,18 @@ import CDP from 'chrome-remote-interface';
 
 let client = null;
 let targetInfo = null;
+let preferredTargetId = null; // set by switchTab() so the next connect() attaches to the right tab
 const CDP_HOST = 'localhost';
 const CDP_PORT = 9222;
+
+/**
+ * Set a preferred CDP target id for the next connect() call.
+ * Used by tab_switch to ensure subsequent evaluate() calls hit the activated tab.
+ * Passing null clears the preference (next connect picks the first chart target).
+ */
+export function setPreferredTarget(targetId) {
+  preferredTargetId = targetId || null;
+}
 const MAX_RETRIES = 5;
 const BASE_DELAY = 500;
 
@@ -90,7 +100,14 @@ export async function connect() {
 async function findChartTarget() {
   const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
   const targets = await resp.json();
-  // Prefer targets with tradingview.com/chart in the URL
+  // If a preferred target was set (e.g. by tab_switch), prefer it. Otherwise
+  // fall back to the first tradingview chart target.
+  if (preferredTargetId) {
+    const preferred = targets.find(t => t.id === preferredTargetId && t.type === 'page');
+    if (preferred) return preferred;
+    // Stale preference (tab closed); clear it and fall through.
+    preferredTargetId = null;
+  }
   return targets.find(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url))
     || targets.find(t => t.type === 'page' && /tradingview/i.test(t.url))
     || null;
