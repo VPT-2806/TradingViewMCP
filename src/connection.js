@@ -2,8 +2,8 @@ import CDP from 'chrome-remote-interface';
 
 let client = null;
 let targetInfo = null;
-const CDP_HOST = 'localhost';
-const CDP_PORT = 9222;
+const CDP_HOST = process.env.TV_CDP_HOST || 'localhost';
+const CDP_PORT = Number(process.env.TV_CDP_PORT) || 9222;
 const MAX_RETRIES = 5;
 const BASE_DELAY = 500;
 
@@ -50,9 +50,17 @@ export function requireFinite(value, name) {
 export async function getClient() {
   if (client) {
     try {
-      // Quick liveness check
-      await client.Runtime.evaluate({ expression: '1', returnByValue: true });
-      return client;
+      // Liveness + correctness: the cached client must be on an actual chart page
+      // (charting API present), not the window shell / new-tab. A bare '1' probe
+      // passes on any live page, which let a stale shell connection stick.
+      const probe = await client.Runtime.evaluate({
+        expression: "typeof window.TradingViewApi !== 'undefined' && !!(window.TradingViewApi && window.TradingViewApi._activeChartWidgetWV)",
+        returnByValue: true,
+      });
+      if (probe.result?.value === true) return client;
+      // Connected to a non-chart target — drop it and reconnect to the chart page.
+      client = null;
+      targetInfo = null;
     } catch {
       client = null;
       targetInfo = null;
@@ -90,10 +98,16 @@ export async function connect() {
 async function findChartTarget() {
   const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
   const targets = await resp.json();
-  // Prefer targets with tradingview.com/chart in the URL
-  return targets.find(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url))
-    || targets.find(t => t.type === 'page' && /tradingview/i.test(t.url))
-    || null;
+  const pages = targets.filter(t => t.type === 'page');
+  // 1) Real chart page: web (tradingview.com/chart) or desktop (Electron) where the
+  //    loaded layout URL contains /chart/.
+  const chart = pages.find(t => /tradingview\.com\/chart|\/chart\//i.test(t.url));
+  if (chart) return chart;
+  // 2) Desktop fallback: every TradingView.app file:// page matches /tradingview/i,
+  //    so the old fallback grabbed the window shell / new-tab. Exclude known
+  //    non-chart shells/helpers instead of taking the first match blindly.
+  const NON_CHART = /new-tab|tooltip|browser-api-container|renderer-services|drag-service|\/window\/index\.html/i;
+  return pages.find(t => /tradingview/i.test(t.url) && !NON_CHART.test(t.url)) || null;
 }
 
 export async function getTargetInfo() {
