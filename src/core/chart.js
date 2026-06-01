@@ -115,7 +115,8 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
   }
 }
 
-export async function getVisibleRange() {
+export async function getVisibleRange({ _deps } = {}) {
+  const { evaluate } = _resolve(_deps);
   const result = await evaluate(`
     (function() {
       var chart = ${CHART_API};
@@ -157,7 +158,8 @@ export async function setVisibleRange({ from, to, _deps }) {
   return { success: true, requested: { from, to }, actual: actual || { from: 0, to: 0 } };
 }
 
-export async function scrollToDate({ date }) {
+export async function scrollToDate({ date, _deps } = {}) {
+  const { evaluate } = _resolve(_deps);
   let timestamp;
   if (/^\d+$/.test(date)) timestamp = Number(date);
   else timestamp = Math.floor(new Date(date).getTime() / 1000);
@@ -175,28 +177,84 @@ export async function scrollToDate({ date }) {
   const from = timestamp - halfWindow;
   const to = timestamp + halfWindow;
 
-  await evaluate(`
+  // Load historical bars until target timestamp is in memory.
+  // requestMoreData() is async (triggers a network fetch). We must await in Node.js
+  // between rounds so TV has time to receive and store each chunk before we check again.
+  const MAX_ROUNDS = 20;
+  const ROUND_DELAY_MS = 1200;
+  let loaded = { firstDate: null, targetReached: false };
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    loaded = await evaluate(`
+      (function() {
+        var m = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget.model();
+        var bars = m.mainSeries().bars();
+        var fi = bars.firstIndex();
+        var fv = bars.valueAt(fi);
+        var firstTs = fv ? fv[0] : null;
+        var target = ${timestamp};
+        var reached = firstTs !== null && firstTs <= target;
+        if (!reached) {
+          m.mainSeries().requestMoreData(10000);
+          m.timeScale().requestMoreHistoryPoints(10000);
+        }
+        return { firstTs, firstDate: firstTs ? new Date(firstTs*1000).toISOString().split('T')[0] : null, targetReached: reached };
+      })()
+    `);
+    if (loaded?.targetReached) break;
+    await new Promise(r => setTimeout(r, ROUND_DELAY_MS));
+  }
+
+  // If the feed doesn't reach the target date, report early without a bad scroll.
+  if (!loaded?.targetReached) {
+    return {
+      success: true, date, centered_on: timestamp, resolution,
+      data_loaded_from: loaded?.firstDate || null,
+      scrolled_to_target: false,
+      note: `Feed limit: oldest available bar is ${loaded?.firstDate}. Target ${date} is before the feed start.`,
+    };
+  }
+
+  // Target is in memory — find the bar index closest to timestamp and center on it.
+  const scrolled = await evaluate(`
     (function() {
-      var chart = ${CHART_API};
+      var chart = window.TradingViewApi._activeChartWidgetWV.value();
       var m = chart._chartWidget.model();
       var ts = m.timeScale();
       var bars = m.mainSeries().bars();
       var startIdx = bars.firstIndex();
       var endIdx = bars.lastIndex();
-      var fromIdx = startIdx, toIdx = endIdx;
+      var target = ${timestamp};
+      var halfBars = 25;
+      // Find last bar at or before target timestamp
+      var targetIdx = startIdx;
       for (var i = startIdx; i <= endIdx; i++) {
         var v = bars.valueAt(i);
-        if (v && v[0] >= ${from} && fromIdx === startIdx) fromIdx = i;
-        if (v && v[0] <= ${to}) toIdx = i;
+        if (v && v[0] <= target) targetIdx = i;
+        else if (v && v[0] > target) break;
       }
+      var fromIdx = Math.max(startIdx, targetIdx - halfBars);
+      var toIdx = Math.min(endIdx, targetIdx + halfBars);
       ts.zoomToBarsRange(fromIdx, toIdx);
+      var fv = bars.valueAt(targetIdx);
+      return { targetIdx: targetIdx, actualDate: fv ? new Date(fv[0]*1000).toISOString().split('T')[0] : null };
     })()
   `);
-  await new Promise(r => setTimeout(r, 500));
-  return { success: true, date, centered_on: timestamp, resolution, window: { from, to } };
+
+  await new Promise(r => setTimeout(r, 300));
+  return {
+    success: true,
+    date,
+    centered_on: timestamp,
+    resolution,
+    data_loaded_from: loaded?.firstDate || null,
+    scrolled_to_target: true,
+    actual_date: scrolled?.actualDate || null,
+    window: { from, to },
+  };
 }
 
-export async function symbolInfo() {
+export async function symbolInfo({ _deps } = {}) {
+  const { evaluate } = _resolve(_deps);
   const result = await evaluate(`
     (function() {
       var chart = ${CHART_API};
