@@ -2,6 +2,7 @@ import CDP from 'chrome-remote-interface';
 
 let client = null;
 let targetInfo = null;
+let dedicatedTabId = null;
 const CDP_HOST = 'localhost';
 const CDP_PORT = 9222;
 const MAX_RETRIES = 5;
@@ -88,12 +89,50 @@ export async function connect() {
 }
 
 async function findChartTarget() {
+  // If we have a dedicated tab, verify it still exists and use it
+  if (dedicatedTabId) {
+    const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
+    const targets = await resp.json();
+    const existing = targets.find(t => t.id === dedicatedTabId);
+    if (existing) return existing;
+    // Tab no longer exists — fall through to adopt another open chart tab
+    dedicatedTabId = null;
+  }
+  return createDedicatedTab();
+}
+
+// Claim a chart tab to use as the MCP's dedicated tab.
+//
+// NOTE: TradingView Desktop (Electron) does NOT allow opening tabs via CDP —
+// `GET /json/new` returns 405 ("unsafe HTTP verb"), `PUT /json/new` returns 500
+// ("Could not create new page"), and `Target.createTarget` reports "Not supported".
+// So "dedicated" means we adopt a chart tab the user already has open and pin to it
+// (remembered in dedicatedTabId; switchTab can repoint us). capture_screenshot then
+// calls Page.bringToFront() on this tab so the screenshot matches the data layer.
+async function createDedicatedTab() {
   const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
   const targets = await resp.json();
-  // Prefer targets with tradingview.com/chart in the URL
-  return targets.find(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url))
-    || targets.find(t => t.type === 'page' && /tradingview/i.test(t.url))
-    || null;
+  const chart = targets.find(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url))
+    || targets.find(t => t.type === 'page' && /tradingview/i.test(t.url));
+  if (!chart) {
+    throw new Error('No TradingView chart tab found. Open a chart in TradingView Desktop (tradingview.com/chart).');
+  }
+  dedicatedTabId = chart.id;
+  return chart;
+}
+
+/**
+ * Update the dedicated tab id (called by switchTab when the user changes tabs).
+ */
+export function setDedicatedTab(id) {
+  dedicatedTabId = id;
+}
+
+/**
+ * Return the current dedicated tab id (null if not yet set).
+ */
+export function getDedicatedTabId() {
+  return dedicatedTabId;
 }
 
 export async function getTargetInfo() {
@@ -129,6 +168,7 @@ export async function disconnect() {
     try { await client.close(); } catch {}
     client = null;
     targetInfo = null;
+    // NOTE: dedicatedTabId is intentionally preserved so reconnect finds the same tab
   }
 }
 
